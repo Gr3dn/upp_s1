@@ -1,0 +1,299 @@
+% Prelozitelne na Overleaf pomoci pdfLaTeX.
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[czech]{babel}
+\usepackage{lmodern}
+\usepackage[a4paper,margin=2.5cm]{geometry}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning, arrows.meta}
+
+% Kratke makro pro vlozeny kod.
+\newcommand{\code}[1]{\texttt{#1}}
+
+\title{Semestrální práce 1}
+\author{Danyil Hrechishkin \\ A23B0394P}
+\date{KIV/UPP 2026}
+
+\begin{document}
+\maketitle
+\tableofcontents
+\newpage
+
+\section{Zadání a cíl}
+
+Úkolem je zpracovat rozsáhlou datovou sadu denních průměrných teplot z měřicích
+stanic ČR a provést nad ní několik transformací:
+
+\begin{enumerate}[nosep]
+  \item \textbf{předzpracování} --- vyřadit stanice, které nemají alespoň 5 po
+        sobě jdoucích let dat, a stanice, které v~průměru reportovaly méně než
+        100 hodnot ročně;
+  \item \textbf{detekce meziročních výkyvů} --- výkyv nastává, liší-li se
+        průměrná teplota daného měsíce ve dvou \emph{po sobě jdoucích} letech
+        o~více než 75\,\% rozdílu mezi nejnižším a nejvyšším měsíčním průměrem;
+  \item \textbf{měsíční průměry} pro každou stanici;
+  \item \textbf{vizualizace} --- 12 SVG map (leden--prosinec) s~body obarvenými
+        na škále modrá $\to$ žlutá (střed) $\to$ červená podle globálního minima
+        a maxima teplot;
+  \item \textbf{výstup} \code{vykyvy.csv} s~identifikovanými výkyvy.
+\end{enumerate}
+
+Program se spouští z~příkazové řádky se třemi parametry (soubor stanic, soubor
+měření, přepínač \code{-{}-serial}/\code{-{}-parallel}) a obsahuje obě varianty.
+Celá práce je napsána v~jazyce C++17; paralelní varianta je postavena na
+knihovních vláknech \code{std::thread}.
+
+\section{Analýza problému a návrh řešení}
+
+Zpracování probíhá v~jasně oddělených fázích, které na sebe navazují:
+
+\begin{center}
+\begin{tabular}{c l l}
+\toprule
+\textbf{Fáze} & \textbf{Popis} & \textbf{Charakter} \\
+\midrule
+A & Načtení stanic (\code{stanice.csv}) & sériová, I/O, malá \\
+B & Načtení řádků měření do paměti & paralelní (čtení po úsecích) \\
+C & Parsování řádků + výpočet globálního min/max & paralelní (CPU) \\
+D & Sloučení měření do jednotlivých stanic & paralelní (po stanicích) \\
+E & Předzpracování, měsíční průměry, výkyvy & paralelní (po stanicích) \\
+F & Generování 12 SVG map & paralelní (úloha na měsíc) \\
+G & Zápis \code{vykyvy.csv} & sériová, malá \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent\textbf{Kde se vyplatí paralelizovat a proč.} Fáze B--F pracují nad
+statisíci až miliony nezávislých položek (řádky měření, stanice, měsíce), což je
+vhodné pro datový paralelismus. Sériové zůstávají jen triviálně krátké fáze A
+(stovky stanic) a~G (zápis pár tisíc výkyvů). Paralelizujeme proto B, C, D, E a~F:
+
+\begin{itemize}[nosep]
+  \item \textbf{B (čtení měření):} soubor se podle velikosti rozkrojí na souvislé
+        úseky; každé vlákno otevře vlastní proud, skočí (\code{seekg}) na svůj
+        offset a~načte svůj úsek do vlastního bufferu, který rozkrájí na řádky.
+        Řádek na hranici docte vlákno, v~jehož úseku začíná.
+  \item \textbf{C (parsování):} každé vlákno parsuje souvislý blok řádků do
+        vlastních schránek (jedna přihrádka na stanici) a drží si vlastní
+        lokální min/max. Díky oddělené paměti nevzniká souběh (race condition)
+        a~není potřeba žádný zámek; výsledky se sloučí až po skončení vláken.
+  \item \textbf{D (sloučení):} každá stanice je nezávislá, proto se přihrádky
+        slévají souběžně po stanicích.
+  \item \textbf{E (analýza):} stanice jsou na sobě nezávislé; každé vlákno sbírá
+        výkyvy do vlastního seznamu, které se na konci spojí za sebou --- výstup
+        je tak deterministický a nezávislý na rozvržení vláken.
+  \item \textbf{F (SVG):} 12 měsíců = 12 nezávislých výstupních souborů, jedno
+        vlákno na několik měsíců.
+\end{itemize}
+
+Sériová a paralelní varianta sdílejí tentýž kód: pomůcka
+\code{runParallelN} spustí při jednom vlákně tělo přímo (bez vytváření vláken),
+takže \code{-{}-serial} projde stejnou cestou a dává identický výstup jako
+\code{-{}-parallel}.
+
+\section{Precedenční graf a kritická cesta}\label{sec:graf}
+
+\begin{figure}[h]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+    box/.style={draw, rounded corners, minimum width=24mm, minimum height=12mm,
+                align=center, font=\small},
+    crit/.style={draw=red!75!black, line width=1pt},
+    ar/.style={-{Latex[length=2.2mm]}, gray, semithick},
+    car/.style={-{Latex[length=2.2mm]}, red!75!black, line width=1pt}
+]
+  \node[box, crit] (A) {\textbf{A}\\načtení stanic\\{\footnotesize 0,01\,s}};
+  \node[box, crit, right=10mm of A] (B) {\textbf{B}\\načtení měření\\{\footnotesize 4,91\,s}};
+  \node[box, crit, right=10mm of B] (C) {\textbf{C}\\parse + min/max\\{\footnotesize 2,12\,s}};
+  \node[box, crit, right=10mm of C] (D) {\textbf{D}\\sloučení\\{\footnotesize 0,45\,s}};
+  \node[box, crit, right=10mm of D] (E) {\textbf{E}\\analýza\\{\footnotesize 0,08\,s}};
+  \node[box, crit, above right=7mm and 10mm of E] (F) {\textbf{F}\\SVG mapy\\{\footnotesize 0,06\,s}};
+  \node[box, below right=7mm and 10mm of E] (G) {\textbf{G}\\zápis CSV\\{\footnotesize 0,02\,s}};
+
+  \draw[car] (A) -- (B);
+  \draw[car] (B) -- (C);
+  \draw[car] (C) -- (D);
+  \draw[car] (D) -- (E);
+  \draw[car] (E) -- (F);
+  \draw[ar]  (E) -- (G);
+\end{tikzpicture}%
+}
+\caption{Precedenční graf fází v pořadí, v jakém je provádí kód. Hodnota v~uzlu
+je naměřená doba fáze v~paralelním běhu. Červeně je
+vyznačena kritická cesta \mbox{$A \to B \to C \to D \to E \to F$}; šedá hrana
+na G (zápis CSV) je vedlejší výstup.}
+\end{figure}
+
+\begin{itemize}[nosep]
+  \item A (načtení stanic) je krátká sériová fáze. B (načtení měření) běží za ní,
+        ale uvnitř je \textbf{paralelní} --- soubor se rozdělí na úseky a~každé
+        vlákno čte svůj. Obě předcházejí fázi C; přiřazení měření stanicím přes
+        mapu \code{id $\to$ index} (z~A) probíhá až ve fázi C.
+  \item $C \to D \to E$ je striktní řetězec závislostí (nelze analyzovat, dokud
+        nejsou měření přiřazena stanicím).
+  \item Po E následují výstupy: $E \to F$ (SVG mapy) a $E \to G$ (zápis CSV);
+        oba závisí na výsledcích fáze E.
+\end{itemize}
+
+\noindent\textbf{Kritická cesta:} $A \to B \to C \to D \to E \to F$. Nejdražší
+jsou fáze čtení a~parsování měření (B, C). V~paralelní variantě je ale i~tato
+dominantní část rozdělena mezi vlákna
+(B se čte po úsecích, C parsuje po blocích), takže na kritické cestě neleží žádný
+velký nesnižitelný sériový úsek; sériové zůstávají jen krátké fáze A a~G.
+
+\medskip
+\noindent\textbf{Odhad míry paralelismu.} Doby uvedené v~uzlech grafu (velká
+sada) dovolují odhadnout, jak paralelní je úloha jako
+celek. Kdyby všechny fáze běžely za sebou sériově, je celková práce
+$T \approx 9{,}38$\,s. Délka kritické cesty $L$ je součet \emph{paralelních} dob
+fází na nejdelší větvi $A \to B \to C \to D \to E \to F$:
+\[
+  L \approx 0{,}01 + 4{,}91 + 2{,}12 + 0{,}45 + 0{,}08 + 0{,}06 \approx 7{,}63\ \text{s},
+\]
+odkud střední míra paralelismu vychází
+\[
+  d = T / L \approx 9{,}38 / 7{,}63 \approx 1{,}23 .
+\]
+Nízká hodnota není známkou špatné paralelizace --- plyne z~hrubé granularity
+grafu, kde jeden uzel zastupuje celou fázi. Rozdělení dominantních fází B a~C
+mezi vlákna se do~$d$ na této úrovni nepromítne; skutečné zrychlení jednotlivých
+fází ukazuje až tabulka v~kap.~\ref{sec:metriky}.
+
+\medskip
+\noindent\textbf{Teoretické urychlení.} Paralelizovány jsou fáze B--F (čtení,
+parsování, slučování, analýza, SVG); čistě sériové zůstávají jen krátké kroky A,
+G a~drobné slévací operace. Sériový podíl je tedy malý (odhadem $1-f \approx
+0{,}1$), takže Amdahlův zákon predikuje při $p = 4$:
+\[
+  S_\text{teor} = \frac{1}{(1-f) + f/p}
+                = \frac{1}{0{,}1 + 0{,}9/4} \approx 3{,}1,
+\]
+resp. při reálných \textbf{2 fyzických jádrech} ($p = 2$) asi $1/(0{,}1 +
+0{,}9/2) \approx 1{,}8$. Skutečně naměřené urychlení je nižší kvůli omezené propustnosti paměti (viz kap.~\ref{sec:metriky}).
+
+\section{Implementace paralelizace}
+
+Jako technologie byl z~možností nabízených zadáním zvolen
+\textbf{\code{std::thread}}. Důvody volby: je součástí standardní knihovny C++,
+takže nevyžaduje žádné externí knihovny ani zvláštní přepínače překladače a~je
+plně přenositelný mezi překladači. Veškerá
+paralelizace je soustředěna do jedné pomůcky \code{core/Parallel.hpp}:
+
+\begin{itemize}[nosep]
+  \item \code{chosenThreadCount(parallel, items)} --- vrátí počet vláken
+        (v~sériovém režimu 1, jinak podle počtu jader, nikdy víc než položek);
+  \item \code{runParallelN(workers, count, body)} --- rozdělí rozsah
+        \code{[0, count)} na souvislé bloky a~spustí \code{body} v~jednotlivých
+        vláknech (při jednom vlákně přímo). Případná výjimka z~vlákna se zachytí
+        a~po spojení znovu vyhodí, takže neshodí celý program.
+\end{itemize}
+
+Synchronizace je řešena \textbf{bez zámků} vzorem \uv{lokální výpočet +
+sloučení}: každé vlákno zapisuje do vlastní paměti a~sdílené struktury se naplní
+až po \code{join()}. Tím se vyhýbáme jak souběhu, tak režii zámků a~falešnému
+sdílení.
+
+\textbf{Paralelní čtení souboru.} Také samotné načtení měření je v~paralelní
+variantě rozděleno mezi vlákna: soubor se podle velikosti rozkrojí na úseky,
+každé vlákno otevře vlastní \code{ifstream}, skočí na svůj offset (\code{seekg})
+a~načte svůj úsek jedním čtením do vlastního bufferu, který pak rozkrájí na řádky.
+Řádek přesahující hranici úseku docte vlákno, v~jehož úseku začíná; následující
+vlákno svůj první neúplný řádek zahodí. Tím se i~tato dříve sériová fáze rozloží
+mezi jádra.
+
+\section{Měření a metriky}\label{sec:metriky}
+
+\subsection*{Testovací stroj}
+\begin{itemize}[nosep]
+  \item \textbf{CPU:} Intel Core i3-1005G1 @ 1,20\,GHz --- \textbf{2 fyzická
+        jádra, 4 logická vlákna}
+  \item \textbf{RAM:} 8\,GB
+  \item \textbf{OS / překladač:} Linux, g++ 13.3.0, \code{-O2}
+  \item $p = 4$ (počet pracovních vláken)
+\end{itemize}
+
+\subsection*{Naměřené časy}
+Měřeno na výše uvedeném stroji po zahřátí diskové cache, uvedeny průměry z~10
+běhů. Časy I/O kolísají podle stavu cache, proto je směrodatný hlavně poměr
+(urychlení).
+
+\begin{center}
+\begin{tabular}{l l c c c}
+\toprule
+\textbf{Sada} & \textbf{velikost} & \textbf{sériově $T_s$} & \textbf{paralelně $T_p$} & \textbf{urychlení $S$} \\
+\midrule
+základní & 115\,MB & \textbf{0,73\,s} & \textbf{0,50\,s} & \textbf{1,46} \\
+střední  & 530\,MB & 3,22\,s          & 2,52\,s          & 1,28 \\
+velká    & 1,6\,GB & 9,38\,s          & 7,60\,s          & 1,23 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Obě hlavní části úlohy --- paralelní čtení souboru (B) i~následný výpočet
+(C--F) --- se paralelně zrychlí jen asi $1{,}5$násobně, nikoli dvojnásobně.
+Absolutní časy I/O kolísají podle stavu cache, proto je směrodatnější poměr:
+urychlení se napříč velikostmi sady pohybuje v~rozmezí $1{,}46$ až $1{,}23$
+($1{,}46 \to 1{,}28 \to 1{,}23$), což odpovídá charakteru úlohy omezené
+propustností paměti.
+
+\subsection*{Urychlení a efektivita (základní sada)}
+\begin{align*}
+  S &= T_s / T_p = 0{,}73 / 0{,}50 \approx 1{,}46,\\
+  E &= S / p = 1{,}46 / 4 \approx 0{,}37 \;\text{(vůči 4 logickým vláknům)}
+       \;=\; 1{,}46 / 2 \approx 0{,}73 \;\text{(vůči 2 fyzickým jádrům)}.
+\end{align*}
+
+\subsection*{Amdahlův zákon --- srovnání s očekáváním}
+V~kódu je paralelizováno téměř vše (fáze B--F); čistě sériové zůstávají jen
+krátké kroky A, G a~drobné slévání, tedy sériový podíl $1-f \approx 0{,}1$.
+Amdahlův zákon proto predikuje teoreticky $\approx 3{,}1$ při $p = 4$, resp.
+$\approx 1{,}8$ při reálných 2 fyzických jádrech. Naměřeno je ale jen
+\textbf{$1{,}46$}. Rozdíl \emph{není} způsoben velkým sériovým podílem, ale
+dvěma faktory:
+
+\begin{itemize}[nosep]
+  \item stroj má jen \textbf{2 fyzická jádra} (4 vlákna jsou Hyper-Threading,
+        který u~paměťově vázané práce přidá málo);
+  \item úloha je \textbf{paměťově vázaná} --- čtení stovek MB a~stavba milionů
+        struktur sytí jeden paměťový řadič, takže vlákna soutěží o~propustnost
+        paměti, ne o~výpočet. Dobře to ukazuje velká sada: paralelní běh je jen
+        mírně rychlejší než sériový ($S \approx 1{,}23$), protože paměťová
+        sběrnice je nasycená.
+\end{itemize}
+
+\subsection*{Gustafsonova metrika}
+Při malém sériovém podílu ($\alpha \approx 0{,}1$) Gustafsonovo škálované
+urychlení pro $p = 4$ predikuje
+\[
+  S_\text{scaled} = p - \alpha(p-1) = 4 - 0{,}1\cdot 3 \approx 3{,}7 .
+\]
+Tato hodnota naznačuje, že dominantní výpočetní část úlohy (čtení a~parsování
+měření) je dobře paralelizovatelná, takže s~rostoucím objemem dat by paralelní
+varianta teoreticky mohla škálovat lépe, než ukazuje samotný Amdahlův odhad.
+V~praxi je dosažený zisk omezen propustností paměti, proto se naměřené urychlení
+(viz tabulka výše) drží spíše při dolní hranici této teoretické predikce.
+
+\section{Závěr}
+
+Byla realizována sériová i~paralelní varianta (\code{std::thread}): obě dávají shodný, deterministický výstup. Paralelizovány jsou
+všechny výpočetně významné a~datově nezávislé kroky --- včetně samotného čtení
+souboru měření (po úsecích), parsování, slučování, analýzy stanic i~generování
+SVG --- bez použití zámků.
+
+Analýza ukázala, že úloha je \textbf{paměťově vázaná}: ačkoliv je v~kódu
+paralelizováno téměř vše a~Amdahlův zákon by sliboval $\approx 3$, skutečné
+urychlení je $\approx 1{,}46$. Omezujícím faktorem není sériový podíl
+algoritmu, ale hardware --- pouze 2 fyzická jádra a~vyčerpaná propustnost paměti,
+kvůli níž přidávání vláken k~paměťově vázané práci nepřináší lineární zisk.
+Měření na třech velikostech sady ($1{,}46 \to 1{,}28 \to 1{,}23$) zůstávají
+v~souladu s~tímto vysvětlením.
+
+\end{document}

@@ -1,0 +1,26 @@
+
+# .gitignore — verzovat jen vlastni projekt, vse ostatni ignorovat.
+#
+# Ignorujeme vsechny polozky v korenovem adresari a pak znovu povolime
+# jen ty, ktere k projektu opravdu patri. Tim se z repozitare automaticky
+# vynechaji ciziho projekty, stazena data, prednasky i vystupy programu.
+
+# 1) ignoruj vse v korenovem adresari
+/*
+
+# 2) znovu povol jen soubory a slozky vlastniho projektu
+!/.gitignore
+!/src/
+!/Makefile
+!/README.md
+!/czmap.svg
+!/doc/
+
+# Pozn.: timto zustava ignorovano mimo jine:
+#   - build/            (mezivysledky prekladu)
+#   - upp_sp1           (prelozeny program)
+#   - vykyvy.csv        (vystup)
+#   - leden.svg ...     (vystupni mapy)
+#   - meteodata/        (stazena data)
+#   - lecture/          (prednasky)
+#   - hleb/, A23B0407P_Mazur/  (ciziho projekty)
